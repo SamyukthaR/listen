@@ -1,6 +1,6 @@
 /* Offline support: the page itself is fetched fresh when there is a connection and from the cache when
    there isn't. Book audio is not cached here; the page keeps downloads in IndexedDB. */
-const CACHE = 'paper2audio-v1';
+const CACHE = 'paper2audio-v2';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'site.json', 'index.bin',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 

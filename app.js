@@ -52,7 +52,16 @@ async function deriveKey(password) {
   const master = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(salt), iterations }, base, 256);
   const mac = await crypto.subtle.importKey('raw', master, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const raw = await crypto.subtle.sign('HMAC', mac, enc.encode('paper2audio aes'));
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+const canSeal = () => !!S.key?.usages?.includes('encrypt');  // keys saved before adding papers existed can't
+
+async function seal(path, bytes, key = S.key) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(path) }, key, bytes));
+  const out = new Uint8Array(16 + ct.length);
+  out.set(enc.encode('P2A1')); out.set(iv, 4); out.set(ct, 16);
+  return out;
 }
 
 async function unseal(path, buf, key = S.key) {
@@ -126,7 +135,11 @@ function showLock(message = '') {
 function route() {
   if (!S.key || !S.index) return showLock();
   const m = /^#b=([0-9a-f]+)$/.exec(location.hash);
-  if (m) openBook(m[1]); else renderLibrary();
+  const add = /^#add=(.*)$/.exec(location.hash);  // e.g. from a Shortcut on the share sheet
+  if (add) {
+    history.replaceState(null, '', location.pathname);
+    renderLibrary().then(() => openAdd(decodeURIComponent(add[1])));
+  } else if (m) openBook(m[1]); else renderLibrary();
 }
 const go = hash => { if (location.hash === hash || (!hash && location.hash.length <= 1)) route(); else location.hash = hash; };
 
@@ -168,6 +181,7 @@ $('lock-form').addEventListener('submit', async e => {
     $('pw').value = '';
     $('lock-msg').textContent = '';
     await prune();
+    await loadRequests();
     route();
   } catch (err) {
     $('lock-msg').textContent = err instanceof WrongKey ? 'That password didn’t open it. Try again.' : 'Couldn’t load your papers. Check your connection.';
@@ -180,6 +194,7 @@ $('lock-btn').addEventListener('click', async () => {
   audio.pause();
   await idbDel('kv', 'key').catch(() => {});
   S.key = S.index = null;
+  Object.assign(R, { token: null, status: null, files: [], checked: 0 });
   closeBook();
   history.replaceState(null, '', location.pathname);
   showLock();
@@ -190,6 +205,7 @@ $('lock-btn').addEventListener('click', async () => {
 async function loadIndex() {
   S.index = await fetchSealedJSON('index.bin');
   await prune();
+  if (!R.checked) await loadRequests();
 }
 
 /* drop downloads of books that were removed or made again */
@@ -207,9 +223,12 @@ async function renderLibrary() {
   const have = new Set(await idbKeys('books').catch(() => []));
   ul.textContent = '';
   $('lib-note').textContent = books.length ? `${books.length} paper${books.length === 1 ? '' : 's'} read aloud` : '';
+  $('add-btn').hidden = !canAsk();
+  renderRequests();
   if (!books.length) {
-    const p = el('li', 'lib-empty', 'Nothing here yet. On your Mac, run ');
-    p.append(el('code', '', 'paper2audio phone add <arXiv id>'), ' and reload this page.');
+    const p = el('li', 'lib-empty');
+    if (canAsk()) p.append('Nothing here yet. Tap ', el('b', '', 'Add'), ' to ask your Mac for a paper.');
+    else p.append('Nothing here yet. On your Mac, run ', el('code', '', 'paper2audio phone add <arXiv id>'), ' and reload this page.');
     ul.append(p);
   }
   let stored = 0;
@@ -256,7 +275,223 @@ $('now').addEventListener('click', () => S.book && go('#b=' + S.book.id));
 document.addEventListener('visibilitychange', async () => {
   if (document.hidden) { if (S.book) savePos(true); return; }
   if (!S.key) return;
-  try { await loadIndex(); if (!$('library').hidden) renderLibrary(); } catch {}  // new books since last time
+  try { await loadIndex(); await loadRequests(); if (!$('library').hidden) renderLibrary(); } catch {}  // new books since last time
+});
+
+/* ---------------------------------------------------------------- asking the Mac for papers
+   A request is a small encrypted file the phone writes to the `requests` branch of the page's
+   repository through the GitHub API (with a token of the reader's own). The Mac's helper makes the
+   paper and writes its progress to status.bin on the same branch. */
+
+const R = { token: null, status: null, files: [], checked: 0, timer: 0 };
+const canAsk = () => !!(S.index?.repo && S.index?.api);
+const mine = () => { try { return JSON.parse(localStorage.getItem('p2a:reqs')) || {}; } catch { return {}; } };
+const setMine = m => localStorage.setItem('p2a:reqs', JSON.stringify(m));
+const dismissed = () => new Set(JSON.parse(localStorage.getItem('p2a:dismissed') || '[]'));
+
+async function loadToken() {
+  const rec = await idbGet('kv', 'gh').catch(() => null);
+  if (!rec || rec.salt !== S.site.salt) return null;
+  try { return dec.decode(await unseal('gh-token', rec.blob)); } catch { return null; }
+}
+
+function gh(path, opts = {}) {
+  const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) };
+  if (R.token) headers.Authorization = `Bearer ${R.token}`;
+  return fetch(`${S.index.api}/repos/${S.index.repo}/${path}`, { ...opts, headers, cache: 'no-store' });
+}
+
+async function loadRequests() {
+  if (!canAsk()) return;
+  if (R.token == null) R.token = (await loadToken()) || '';
+  R.checked = Date.now();
+  if (!R.token && !Object.keys(mine()).length) return;  // nothing asked for from here: spare GitHub
+  try {
+    const [st, ls] = await Promise.all([
+      gh('contents/status.bin?ref=requests', { headers: { Accept: 'application/vnd.github.raw+json' } }),
+      gh('contents/r?ref=requests'),
+    ]);
+    R.branch = st.status !== 404 || ls.status !== 404;
+    if (st.ok) {
+      try { R.status = JSON.parse(dec.decode(await unseal('status.bin', await st.arrayBuffer()))); } catch { R.status = null; }
+    } else if (st.status === 404) R.status = null;
+    if (ls.ok) R.files = (await ls.json()).map(f => f.name.replace(/\.bin$/, ''));
+    else if (ls.status === 404) R.files = [];
+    R.listed = ls.ok || ls.status === 404;
+  } catch (e) { console.warn('requests', e); }
+}
+
+function requestRows() {
+  const reqs = R.status?.requests || {}, local = mine(), gone = dismissed();
+  const have = new Set(S.index.books.map(b => b.arxiv));
+  const ids = new Set([...Object.keys(local), ...R.files, ...Object.keys(reqs)]);
+  const rows = [];
+  let changed = false;
+  for (const rid of ids) {
+    const r = reqs[rid], arxiv = r?.arxiv || local[rid]?.arxiv || '';
+    const state = r?.state || 'waiting', at = (r?.at ? r.at * 1000 : local[rid]?.at) || 0;
+    if (state === 'ready' && have.has(arxiv)) { if (local[rid]) { delete local[rid]; changed = true; } continue; }
+    if (gone.has(rid)) continue;
+    if (!r && !R.files.includes(rid)) {
+      // asked for here, but GitHub no longer has it: cleared by the Mac after a week, or never sent
+      if (local[rid] && R.listed && Date.now() - at > 10 * 60000) { delete local[rid]; changed = true; }
+      if (!local[rid]) continue;
+    }
+    if ((state === 'failed' || state === 'held') && Date.now() - (r.updated || 0) * 1000 > 3 * 86400000) continue;
+    rows.push({ rid, arxiv, state, at, r });
+  }
+  if (changed) setMine(local);
+  return rows.sort((a, b) => b.at - a.at);
+}
+
+function stateText({ state, r }) {
+  const seen = R.status?.seen ? R.status.seen * 1000 : 0;
+  if (state === 'making') return `Making it · ${r.step || 'starting'}`;
+  if (state === 'ready') return 'Ready · it arrives here in a minute or two';
+  if (state === 'held') return r.message || 'Waiting for next month’s budget';
+  if (state === 'failed') return r.message ? `Couldn’t make it: ${r.message}` : 'Couldn’t make it.';
+  if (!R.branch) return 'Waiting for your Mac. Is the helper on? On the Mac: paper2audio phone helper on';
+  if (seen && Date.now() - seen > 45 * 60000) {
+    const when = new Date(seen).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+    return `Waiting for your Mac. It last checked in ${when}; it may be asleep or offline.`;
+  }
+  return 'Waiting for your Mac';
+}
+
+function renderRequests() {
+  clearTimeout(R.timer);
+  if (!canAsk()) { $('reqs').hidden = true; return; }
+  const rows = requestRows(), list = $('req-list');
+  list.textContent = '';
+  for (const row of rows) {
+    const li = el('li', 'req ' + row.state), txt = el('span', 'req-txt');
+    li.append(el('span', 'req-dot'));
+    txt.append(el('span', 'req-title', row.r?.title || `arXiv:${row.arxiv}`), el('span', 'req-state', stateText(row)));
+    li.append(txt);
+    if (row.state === 'failed' || row.state === 'held') {
+      const b = el('button', 'text-btn', 'Dismiss');
+      b.addEventListener('click', () => {
+        localStorage.setItem('p2a:dismissed', JSON.stringify([...dismissed(), row.rid].slice(-200)));
+        const local = mine(); delete local[row.rid]; setMine(local);
+        renderRequests();
+      });
+      li.append(b);
+    }
+    list.append(li);
+  }
+  $('reqs').hidden = !rows.length;
+  // keep an eye on it while something is on its way
+  if (rows.some(r => r.state === 'waiting' || r.state === 'making' || r.state === 'ready')) {
+    R.timer = setTimeout(async () => {
+      if (document.hidden || $('library').hidden || !S.key) return;
+      const before = S.index.books.length;
+      await loadRequests();
+      if (requestRows().some(r => r.state === 'ready')) await loadIndex().catch(() => {});
+      if (S.index.books.length !== before) renderLibrary(); else renderRequests();
+    }, 20000);
+  }
+}
+
+function parseArxiv(text) {
+  const t = text.trim().replace(/^arxiv:\s*/i, '');
+  const m = /(\d{4}\.\d{4,5}(?:v\d+)?)/.exec(t) || /([a-z][a-z-]*(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)/i.exec(t);
+  return m ? m[1] : '';
+}
+
+const usd = x => (x >= 1 && Math.abs(x - Math.round(x)) < 0.005) ? `$${Math.round(x)}` : `$${x.toFixed(2)}`;
+
+function addMsg(text, ok = false) { $('add-msg').textContent = text; $('add-msg').classList.toggle('ok', ok); }
+
+async function openAdd(prefill = '') {
+  if (!canAsk()) return;
+  if (R.token == null) R.token = (await loadToken()) || '';
+  $('add-id').value = prefill;
+  $('add-token').value = '';
+  $('add-pw').value = '';
+  $('add-pw-box').hidden = canSeal();
+  $('token-box').hidden = !!R.token;
+  $('token-forget-row').hidden = !R.token;
+  for (const e of document.querySelectorAll('.repo-name')) e.textContent = S.index.repo;
+  for (const e of document.querySelectorAll('.repo-short')) e.textContent = S.index.repo.split('/')[1];
+  const b = R.status?.budget;
+  $('add-cost').textContent = b
+    ? `A new paper uses about 50 cents of Claude credits. This month: ${usd(b.spent)} of your ${usd(b.cap)} limit.`
+    : 'A new paper uses about 50 cents of Claude credits. Your Mac makes it when it’s awake; about 15 minutes for a long paper.';
+  addMsg('');
+  $('add').showModal();
+  if (!prefill) setTimeout(() => $('add-id').focus(), 80);
+}
+$('add-btn').addEventListener('click', () => openAdd());
+$('add').addEventListener('click', e => { if (e.target === $('add')) $('add').close(); });
+$('token-forget').addEventListener('click', async () => {
+  await idbDel('kv', 'gh').catch(() => {});
+  R.token = '';
+  $('token-box').hidden = false;
+  $('token-forget-row').hidden = true;
+});
+
+$('add-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const go = $('add-go');
+  const arxiv = parseArxiv($('add-id').value);
+  if (!arxiv) return addMsg('That doesn’t look like an arXiv link or ID. Example: 2401.12345');
+  const base = arxiv.replace(/v\d+$/, '');
+  if (S.index.books.some(b => b.arxiv.replace(/v\d+$/, '') === base)) return addMsg('That paper is already in your library.');
+  if (requestRows().some(r => r.arxiv.replace(/v\d+$/, '') === base && r.state !== 'failed')) return addMsg('That one is already on its way.');
+  go.disabled = true;
+  try {
+    if (!canSeal()) {
+      const pw = $('add-pw').value;
+      if (!pw) return addMsg('Enter your password once more.');
+      addMsg('Checking the password…', true);
+      const key = await deriveKey(pw);
+      try { await unseal('index.bin', await fetchBuf('index.bin'), key); } catch (err) {
+        if (err instanceof WrongKey) return addMsg('That password didn’t match.');
+        throw err;
+      }
+      S.key = key;
+      if (await idbGet('kv', 'key').catch(() => null)) await idbPut('kv', 'key', { key, salt: S.site.salt }).catch(() => {});
+      $('add-pw-box').hidden = true;
+    }
+    const fresh = !R.token;
+    if (fresh) {
+      const t = $('add-token').value.trim();
+      if (!t) return addMsg('Paste the GitHub token first (see the steps above).');
+      R.token = t;
+    }
+    addMsg('Sending…', true);
+    const rid = Array.from(crypto.getRandomValues(new Uint8Array(8)), x => x.toString(16).padStart(2, '0')).join('');
+    const path = `r/${rid}.bin`, at = Date.now();
+    const blob = await seal(path, enc.encode(JSON.stringify({ arxiv, at })));
+    let bin = '';
+    for (const x of blob) bin += String.fromCharCode(x);
+    const who = { name: 'paper2audio', email: 'paper2audio@localhost' };  // not the reader's own name
+    const res = await gh(`contents/${path}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Request', content: btoa(bin), branch: 'requests', author: who, committer: who }),
+    });
+    if (!res.ok) {
+      const repo = S.index.repo;
+      const why = {
+        401: 'GitHub didn’t accept that token. Check that you copied all of it, and that it hasn’t expired.',
+        403: `That token can’t change ${repo}. Give it Contents: Read and write, for that repository.`,
+        404: `GitHub couldn’t find where requests go. Check the token can see ${repo}, and that the helper is on (on the Mac: paper2audio phone helper on).`,
+      }[res.status] || `GitHub refused it (error ${res.status}). Try again in a moment.`;
+      if (fresh || res.status === 401) { R.token = ''; await idbDel('kv', 'gh').catch(() => {}); $('token-box').hidden = false; }
+      return addMsg(why);
+    }
+    if (fresh) await idbPut('kv', 'gh', { salt: S.site.salt, blob: await seal('gh-token', enc.encode(R.token)) }).catch(() => {});
+    setMine({ ...mine(), [rid]: { arxiv, at } });
+    if (!R.files.includes(rid)) R.files.push(rid);
+    $('add').close();
+    renderLibrary();
+    loadRequests().then(() => { if (!$('library').hidden) renderRequests(); });
+  } catch (err) {
+    console.error(err);
+    addMsg(navigator.onLine === false ? 'You’re offline. Try again when you have a connection.' : 'Couldn’t send it. Try again.');
+  } finally {
+    go.disabled = false;
+  }
 });
 
 /* ---------------------------------------------------------------- opening a book */

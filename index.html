@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://api.github.com; worker-src 'self'; manifest-src 'self'; base-uri 'none'">
 <meta name="theme-color" content="#0a3157">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -31,6 +31,7 @@
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" stroke-width="2.4"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-width="2.4"/></symbol>
 </svg>
 
 <!-- locked -->
@@ -54,14 +55,46 @@
 <main id="library" class="library" hidden>
   <header class="bar">
     <span class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>paper2audio</span>
+    <button id="add-btn" class="text-btn add-btn" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>Add</button>
     <button id="lock-btn" class="text-btn">Lock</button>
   </header>
   <div class="lib-in">
     <h1 class="lib-h">Your papers</h1>
     <p id="lib-note" class="lib-note"></p>
+    <section id="reqs" class="reqs" hidden>
+      <h2>Being made on your Mac</h2>
+      <ul id="req-list" class="req-list"></ul>
+    </section>
     <ul id="books" class="books"></ul>
     <p class="lib-foot" id="lib-foot"></p>
   </div>
+  <dialog id="add" class="sheet">
+    <form method="dialog" class="sheet-head"><h2>Add a paper</h2><button class="text-btn">Cancel</button></form>
+    <form id="add-form" class="add-form" autocomplete="off">
+      <label for="add-id">arXiv link or ID</label>
+      <input id="add-id" type="text" inputmode="url" placeholder="arxiv.org/abs/2401.12345" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go">
+      <div id="add-pw-box" hidden>
+        <label for="add-pw">Your password, once more</label>
+        <input id="add-pw" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off">
+        <p class="hint">This phone was unlocked before adding papers existed; it needs the password once to turn it on.</p>
+      </div>
+      <div id="token-box" class="token-box" hidden>
+        <p class="hint"><b>Connect GitHub, once.</b> Requests go to your <b class="repo-name"></b> repository, where your Mac picks them up. This phone needs a token that can write there:</p>
+        <ol class="steps">
+          <li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub’s new-token page</a> (signed in).</li>
+          <li>Repository access: <b>Only select repositories</b>, then <b class="repo-short"></b>.</li>
+          <li>Permissions: <b>Contents</b>, <b>Read and write</b>. Generate it and copy it.</li>
+        </ol>
+        <label for="add-token">Token</label>
+        <input id="add-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off">
+        <p class="hint small">It stays on this phone, encrypted with your password.</p>
+      </div>
+      <p id="add-cost" class="hint"></p>
+      <button id="add-go" class="primary" type="submit">Make it</button>
+      <p id="add-msg" class="add-msg" role="alert"></p>
+      <p id="token-forget-row" class="forget-row" hidden><button type="button" id="token-forget" class="text-btn">Forget the GitHub token</button></p>
+    </form>
+  </dialog>
   <button id="now" class="now" hidden>
     <span class="now-eq" aria-hidden="true"><i></i><i></i><i></i></span>
     <span class="now-txt"><small>Now playing</small><b id="now-title"></b></span>
